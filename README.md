@@ -37,8 +37,13 @@ Beyond these there are zero-shot applications in masked reconstruction and forec
    ```
 3. Validate that the model behaves as expected. For that run
    ```
+   # Single GPU or CPU
    python -m validation.validate_prithvi_wxc -c validation/config.yaml
+
+   # Multi-GPU (per-GPU batch size comes from validation/config.yaml)
+   torchrun --nproc_per_node=4 -m validation.validate_prithvi_wxc -c validation/config.yaml
    ```
+   The validation script now initializes `torch.distributed` automatically, assigns the correct `LOCAL_RANK`/`RANK` to each process, and uses a `DistributedSampler` plus `DistributedDataParallel` so that each GPU owns its portion of the workload. The `batch_size` in `validation/config.yaml` is interpreted per GPU; the effective global batch is `batch_size * world_size`. If you still encounter CUDA OOM, lower this per‑GPU batch size or set `PRITHVI_VALIDATION_DTYPE=bf16`/`fp16` to use mixed precision.
 4. Run one of the notebooks in the `examples` directory:
    - [Basic inference](examples/PrithviWxC_inference.ipynb)
    - [Rollout inference](examples/PrithviWxC_rollout.ipynb)

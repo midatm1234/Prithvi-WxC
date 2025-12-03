@@ -1,4 +1,5 @@
 import argparse
+import os
 from packaging.version import parse as parse_version
 from typing import Dict
 from collections.abc import Callable
@@ -12,7 +13,9 @@ import numpy as np
 import xarray as xr
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler
 
 from PrithviWxC.dataloaders.merra2_rollout import Merra2RolloutDataset
 from PrithviWxC.model import PrithviWxC
@@ -27,6 +30,66 @@ if parse_version(xr.__version__) >= parse_version('2023.11.0'):
     XARRAY_TO_DATAARRAY = True
 else:
     XARRAY_TO_DATAARRAY = False
+
+def init_distributed() -> tuple[bool, int, int, int, torch.device]:
+    """
+    Initialize torch.distributed if environment variables request it.
+    Returns tuple: (is_distributed, global_rank, local_rank, world_size, device)
+    """
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("SLURM_LOCALID", "0")))
+    distributed = world_size > 1
+
+    if torch.cuda.is_available():
+        device_index = local_rank % torch.cuda.device_count()
+        device = torch.device(f"cuda:{device_index}")
+        torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
+
+    if distributed and not dist.is_initialized():
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        dist.init_process_group(
+            backend=backend,
+            init_method="env://",
+            rank=rank,
+            world_size=world_size,
+        )
+    return distributed, rank, local_rank, world_size, device
+
+def cleanup_distributed() -> None:
+    if dist.is_available() and dist.is_initialized():
+        dist.destroy_process_group()
+
+def resolve_validation_dtype() -> tuple[torch.dtype, bool]:
+    """
+    Decide which dtype to use for validation to help with GPU memory pressure.
+    Returns:
+        compute_dtype: dtype to move tensors into
+        use_autocast: whether to wrap forward pass in autocast
+    """
+    override = os.environ.get("PRITHVI_VALIDATION_DTYPE", "").lower()
+    if override in {"fp32", "float32"}:
+        return torch.float32, False
+    if override in {"bf16", "bfloat16"}:
+        return torch.bfloat16, True
+    if override in {"fp16", "float16"}:
+        return torch.float16, True
+
+    if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16, True
+    if torch.cuda.is_available():
+        return torch.float16, True
+    return torch.float32, False
+
+
+def log_gpu(tag: str, device: torch.device, enabled: bool = True) -> None:
+    if not enabled or device.type != "cuda":
+        return
+    used = torch.cuda.memory_allocated(device) / 1024**3
+    reserved = torch.cuda.memory_reserved(device) / 1024**3
+    print(f"[{tag}] mem used={used:.2f}GB reserved={reserved:.2f}GB")
 
 
 def preproc(batch: list[Dict], padding: dict[tuple[int]], rollout: bool=False) -> dict:
@@ -230,16 +293,13 @@ def preproc(batch: list[Dict], padding: dict[tuple[int]], rollout: bool=False) -
 def assemble_input_scalers(config: ExperimentConfig) -> tuple[torch.Tensor, torch.Tensor]:
     _kwargs_open_dataset = {'chunks' : None, 'cache' : True, 'engine' : 'h5netcdf'}
 
-    with (
-        xr.open_dataset(
-            config.model.input_scalers_surface_path,
-            **_kwargs_open_dataset
-        ) as musigma_surface,
-        xr.open_dataset(
-            config.model.input_scalers_vertical_path,
-            **_kwargs_open_dataset
-        ) as musigma_vertical
-    ):
+    with xr.open_dataset(
+        config.model.input_scalers_surface_path,
+        **_kwargs_open_dataset,
+    ) as musigma_surface, xr.open_dataset(
+        config.model.input_scalers_vertical_path,
+        **_kwargs_open_dataset,
+    ) as musigma_vertical:
         musigma_surface.load()
         musigma_vertical.load()
 
@@ -320,16 +380,13 @@ def assemble_output_scalers(config: ExperimentConfig) -> torch.Tensor:
         variances = sigma**2
         return variances
 
-    with (
-        xr.open_dataset(
-            config.model.output_scalers_surface_path,
-            **_kwargs_open_dataset
-        ) as scaler_surface,
-        xr.open_dataset(
-            config.model.output_scalers_vertical_path,
-            **_kwargs_open_dataset
-        ) as scaler_vertical
-    ):
+    with xr.open_dataset(
+        config.model.output_scalers_surface_path,
+        **_kwargs_open_dataset,
+    ) as scaler_surface, xr.open_dataset(
+        config.model.output_scalers_vertical_path,
+        **_kwargs_open_dataset,
+    ) as scaler_vertical:
         scaler_surface = scaler_surface[config.data.surface_vars]
         scaler_vertical = scaler_vertical[config.data.vertical_vars].sel(lev=config.data.levels)
 
@@ -353,7 +410,13 @@ def assemble_output_scalers(config: ExperimentConfig) -> torch.Tensor:
 
     return variances
 
-def get_dataloaders(config: ExperimentConfig) -> tuple[DataLoader, DataLoader]:
+def get_dataloaders(
+    config: ExperimentConfig,
+    *,
+    distributed: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
+) -> tuple[DataLoader, DataLoader]:
     '''
     Args:
         config: Experiment configuration. Contains configuration parameters for model.
@@ -377,23 +440,42 @@ def get_dataloaders(config: ExperimentConfig) -> tuple[DataLoader, DataLoader]:
         positional_encoding = "fourier",
     )
 
-    valid_loader = DataLoader(
-        dataset=valid_dataset,
-        shuffle=False,
-        batch_size=1,
-        pin_memory=True,
-        drop_last=False,
-        collate_fn=partial(
+    sampler = None
+    if distributed:
+        sampler = DistributedSampler(
+            valid_dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=False,
+            drop_last=False,
+        )
+
+    per_device_batch = config.batch_size
+    global_batch = per_device_batch * world_size
+
+    loader_kwargs = {
+        "dataset": valid_dataset,
+        "shuffle": False,
+        "batch_size": per_device_batch,
+        "pin_memory": True,
+        "drop_last": False,
+        "sampler": sampler,
+        "collate_fn": partial(
             preproc,
             padding=config.data.padding,
             rollout=config.model.rollout,
         ),
-        num_workers=1,
-        prefetch_factor=1,
-        persistent_workers=True,
-    )
+        "num_workers": config.dl_num_workers,
+        "persistent_workers": config.dl_num_workers > 0,
+    }
+    if config.dl_num_workers > 0:
+        loader_kwargs["prefetch_factor"] = config.dl_prefetch_size
 
-    print(f"--> Validation batches: {len(valid_loader):,.0f}")
+    valid_loader = DataLoader(**loader_kwargs)
+
+    print(f"--> Validation batches (per rank): {len(valid_loader):,.0f}")
+    if distributed:
+        print(f"--> Batch size per device: {per_device_batch}; global batch size: {global_batch}.")
     print(f"--> Batch shape (UPPER): {valid_dataset.upper_shape}")
     print(f"--> Batch shape (SURFACE): {valid_dataset.surface_shape}")
     print(f"--> Validation samples: {len(valid_dataset):,.0f}")
@@ -461,6 +543,9 @@ def make_forecast(
     weights: torch.Tensor,
     variable_names: list[str],
     rollout: int | None = None,
+    compute_dtype: torch.dtype | None = None,
+    use_autocast: bool = False,
+    device: torch.device | None = None,
 ) -> (dict, xr.Dataset, float):
     """
     Args:
@@ -480,7 +565,18 @@ def make_forecast(
 
     print("Starting validation run.")
 
-    dev_batch = {k: v.to("cuda") for k, v in batch.items()}
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    dtype = compute_dtype or torch.float32
+    weights_f32 = weights.float().to(device=device, non_blocking=True)
+    dev_batch = {
+        k: v.to(device, dtype=dtype, non_blocking=True)
+        if torch.is_floating_point(v)
+        else v.to(device, non_blocking=True)
+        for k, v in batch.items()
+    }
+    log_gpu("after_batch_to", device, enabled=(rank == 0))
 
     xlast = dev_batch["x"][:,1]
     dev_batch["lead_time"] = dev_batch["lead_time"][...,0]
@@ -488,27 +584,46 @@ def make_forecast(
     dev_batch["climates"] = dev_batch["climate"]
     dev_batch["ys"] = dev_batch["y"]
 
+    autocast_kwargs = {
+        "device_type": device.type,
+        "dtype": dtype if use_autocast else torch.float32,
+        "enabled": use_autocast,
+    }
+
     for step in tqdm(range(rollout)):
         dev_batch["static"] = dev_batch["statics"][:,step]
         dev_batch["climate"] = dev_batch["climates"][:,step]
         dev_batch["y"] = dev_batch["ys"][:,step]
 
-        prediction = model(dev_batch)
+        try:
+            with torch.autocast(**autocast_kwargs):
+                prediction = model(dev_batch)
+        except torch.cuda.OutOfMemoryError as oom:
+            if rank == 0:
+                print(
+                    "Encountered CUDA OOM during validation. "
+                    "Try lowering per-GPU batch size in validation/config.yaml or set "
+                    "PRITHVI_VALIDATION_DTYPE=bf16/fp16 for lower precision."
+                )
+            raise oom
+        prediction_f32 = prediction.float()
+        target_f32 = dev_batch["y"].float()
+
         xcurr = prediction
         if loss is None:
-            loss = loss_func(prediction, dev_batch)
+            loss = loss_func(prediction_f32, {"y": target_f32})
         else:
-            loss += loss_func(prediction, dev_batch)
-        square_error = (prediction-dev_batch["y"])**2
-        assert square_error.shape == weights.shape
-        rmse.append(
-            torch.sqrt(
-                (square_error * weights).sum(dim=(0, 2, 3)) / weights.sum(dim=(0, 2, 3))
-            ).cpu().numpy()
-        )
+            loss += loss_func(prediction_f32, {"y": target_f32})
+        square_error = (prediction_f32 - target_f32) ** 2
+        assert square_error.shape == weights_f32.shape
+
+        weighted_error = (square_error * weights_f32).sum(dim=(0, 2, 3))
+        weight_sum = weights_f32.sum(dim=(0, 2, 3))
+        rmse.append(torch.sqrt(weighted_error / weight_sum).cpu().numpy())
 
         dev_batch["x"] = torch.cat((xlast[:,None], xcurr[:,None]), dim=1)
         xlast = xcurr
+        log_gpu(f"rollout_step_{step}", device, enabled=(rank == 0))
 
     loss = loss / rollout
     print("Validation run complete.")
@@ -556,32 +671,86 @@ def validation_run(
     lats:np.array,
     variable_names: list[str] = None,
     rollout: int | None = None,
+    compute_dtype: torch.dtype | None = None,
+    use_autocast: bool = False,
+    device: torch.device | None = None,
+    rank: int = 0,
+    world_size: int = 1,
 ):
-    assert len(validation_loader) == 1, "Expecting a single validation sample."
     assert rollout == 20, "Expecting 20 rollout steps."
 
-    lats = torch.from_numpy(lats.reshape(1, 1, lats.shape[0], 1)).to("cuda")
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = compute_dtype or torch.float32
+    lats = torch.from_numpy(lats.reshape(1, 1, lats.shape[0], 1)).to(device, dtype=dtype)
     lats = torch.pi * lats / 180.
     weights = torch.cos(lats).expand(1, len(variable_names), 360, 576)
+    weights = weights.to(device=device, dtype=dtype, non_blocking=True)
 
     model.eval()
 
-    with torch.no_grad():
-        for _, batch in enumerate(validation_loader):
-            assert batch["x"].shape[0] == 1, "Expecting batch size 1."
+    input_hashes = None
+    rmse_tensor = None
+    loss_sum = torch.tensor([0.0], device=device)
+    batch_counter = torch.tensor([0], device=device, dtype=torch.int32)
 
-            input_hashes, rmse, loss = make_forecast(
+    with torch.no_grad():
+        if isinstance(validation_loader.sampler, DistributedSampler):
+            validation_loader.sampler.set_epoch(0)
+
+        for _, batch in enumerate(validation_loader):
+            if batch["x"].shape[0] == 0:
+                continue
+
+            local_hashes, rmse, loss = make_forecast(
                 batch=batch,
                 model=model,
                 loss_func=loss_func,
                 weights=weights,
                 variable_names=variable_names,
                 rollout=rollout,
+                compute_dtype=dtype,
+                use_autocast=use_autocast,
+                device=device,
             )
+            if input_hashes is None:
+                input_hashes = local_hashes
 
-            validate_forecast(input_hashes, rmse)
-            print(f"Validation loss: {loss}")
-            print(f"Reference loss: 0.17125831544399261")
+            rmse_step = torch.from_numpy(
+                rmse.to_array().transpose("step", "variable").values
+            ).to(device=device)
+            rmse_tensor = rmse_step if rmse_tensor is None else rmse_tensor + rmse_step
+
+            loss_sum += torch.tensor(loss, device=device)
+            batch_counter += 1
+
+    if rmse_tensor is None:
+        return None, None, None
+
+    if dist.is_initialized():
+        rmse_tensor = rmse_tensor.contiguous()
+        loss_sum = loss_sum.contiguous()
+        batch_counter = batch_counter.contiguous()
+        dist.all_reduce(rmse_tensor, op=dist.ReduceOp.SUM)
+        dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(batch_counter, op=dist.ReduceOp.SUM)
+
+    total_batches = max(int(batch_counter.item()), 1)
+    rmse_tensor = rmse_tensor / total_batches
+    avg_loss = (loss_sum / total_batches).item()
+
+    rmse = xr.DataArray(
+        data = rmse_tensor.cpu().numpy(),
+        dims=("step", "variable"),
+        coords={
+            "step" : np.arange(rollout),
+            "variable" : variable_names
+        },
+    ).to_dataset(dim="variable")
+
+    if dist.is_initialized() and rank != 0:
+        input_hashes = None
+
+    return input_hashes, rmse, avg_loss
 
 def main(config: ExperimentConfig) -> None:
     '''
@@ -589,6 +758,8 @@ def main(config: ExperimentConfig) -> None:
     Args:
         config: Experiment configuration.
     '''
+    distributed, rank, _local_rank, world_size, device = init_distributed()
+    is_main = rank == 0
 
     # Construct detailed variable names including pressure levels for upper-level variables
     vertical_vars = config.data.vertical_vars
@@ -598,37 +769,65 @@ def main(config: ExperimentConfig) -> None:
         f'{var}_level_{level}' for var in vertical_vars for level in levels
     ]
 
-    print("Downloading validation data")
+    if is_main:
+        print(f"--> Distributed init: rank {rank}/{world_size}, device {device}.")
+        print("Downloading validation data")
     get_data()
-    print("Downloading model data")
+    if is_main:
+        print("Downloading model data")
     get_model_data()
     
     # Get dataloaders
-    val_dl = get_dataloaders(config)
+    val_dl = get_dataloaders(
+        config,
+        distributed=distributed,
+        rank=rank,
+        world_size=world_size,
+    )
 
-    print(f"--> Validation dataset with length {len(val_dl.dataset)}.")
-    print(f"--> Validation data loader with length {len(val_dl)}.")
-    print(f"--> Data samples: {val_dl.dataset.samples}.")
+    if is_main:
+        print(f"--> Validation dataset with length {len(val_dl.dataset)}.")
+        print(f"--> Validation data loader with length {len(val_dl)}.")
+        print(f"--> Data samples: {val_dl.dataset.samples}.")
 
     torch.autograd.set_detect_anomaly(False)
     torch.jit.enable_onednn_fusion(True)
     
-    random.seed(42 + 0)
-    torch.cuda.manual_seed(42 + 0)
-    torch.manual_seed(42 + 0)
-    np.random.seed(42 + 0)
+    seed = 42 + rank
+    random.seed(seed)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    compute_dtype, use_autocast = resolve_validation_dtype()
+    if is_main:
+        print(f"--> Using dtype {compute_dtype} with autocast={use_autocast} for validation.")
 
     # Create model
     model = get_model(config)
 
     rollout_arg = int(config.data.lead_time / -config.data.input_time)
-    print(f"--> Forecast (rollout) validation with {rollout_arg} steps.")
+    if is_main:
+        print(f"--> Forecast (rollout) validation with {rollout_arg} steps.")
 
-    state_dict = torch.load("data/weights/prithvi.wxc.rollout.2300m.v1.pt", weights_only=False)
-    if "model_state" in state_dict:
-        state_dict = state_dict["model_state"]
+    weights_path = Path("data/weights/prithvi.wxc.rollout.2300m.v1.pt")
+    checkpoint = torch.load(
+        weights_path,
+        map_location="cpu",
+        mmap=True,
+        weights_only=False,
+    )
+    state_dict = checkpoint.get("model_state", checkpoint)
+    del checkpoint
     model.load_state_dict(state_dict, strict=True)
-    model = model.to("cuda")
+    target_dtype = compute_dtype if use_autocast else torch.float32
+    model = model.to(device=device, dtype=target_dtype)
+    if distributed:
+        ddp_kwargs = {"find_unused_parameters": False}
+        if device.type == "cuda":
+            ddp_kwargs.update({"device_ids": [device.index], "output_device": device.index})
+        model = DDP(model, **ddp_kwargs)
 
     # Loss functions
     lats = np.linspace(-90, 90, 361)
@@ -640,14 +839,29 @@ def main(config: ExperimentConfig) -> None:
         lats=lats, feature_weights=feature_weights
     )
 
-    validation_run(
+    input_hashes, rmse, loss = validation_run(
         model=model,
         validation_loader=val_dl,
         loss_func=val_loss_func,
         lats=lats,
         variable_names=variable_names,
         rollout=rollout_arg,
+        compute_dtype=target_dtype,
+        use_autocast=use_autocast,
+        device=device,
+        rank=rank,
+        world_size=world_size,
     )
+    if dist.is_initialized():
+        dist.barrier()
+    if is_main:
+        if input_hashes is not None and rmse is not None:
+            validate_forecast(input_hashes, rmse)
+            print(f"Validation loss: {loss}")
+            print(f"Reference loss: 0.17125831544399261")
+        else:
+            print("No validation batches were processed on rank 0.")
+    cleanup_distributed()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser('Prithvi WxC validation')

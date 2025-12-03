@@ -57,13 +57,18 @@ class NormalizedMSELoss(nn.Module):
 
         error = (y_hat - y) ** 2
 
-        if self.weights.device != y_hat.device:
-            self.weights = self.weights.to(y_hat.device)
+        if self.weights.device != y_hat.device or self.weights.dtype != y_hat.dtype:
+            self.weights = self.weights.to(device=y_hat.device, dtype=y_hat.dtype)
         error = self.weights.expand_as(error) * error
 
         if self.feature_weights is not None:
-            if self.feature_weights.device != y_hat.device:
-                self.feature_weights = self.feature_weights.to(y_hat.device)
+            if (
+                self.feature_weights.device != y_hat.device
+                or self.feature_weights.dtype != y_hat.dtype
+            ):
+                self.feature_weights = self.feature_weights.to(
+                    device=y_hat.device, dtype=y_hat.dtype
+                )
             error = self.feature_weights.expand_as(error) * error
 
         error = error.mean()
